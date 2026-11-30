@@ -7,6 +7,7 @@
 //! mutations update the visible list optimistically so keyboard navigation stays
 //! instantaneous.
 
+pub mod compose;
 pub mod html;
 pub mod search;
 
