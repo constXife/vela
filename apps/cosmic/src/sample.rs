@@ -4,8 +4,8 @@
 
 use jiff::{SignedDuration, Timestamp};
 use vela_core::{
-    Attachment, BlobId, EmailAddress, Mailbox, MailboxId, MailboxRole, Message, MessageId,
-    ThreadId, ThreadSummary,
+    Attachment, BlobId, EmailAddress, Identity, IdentityId, Mailbox, MailboxId, MailboxRole,
+    Message, MessageId, ThreadId, ThreadSummary,
 };
 
 fn minutes_ago(mins: i64) -> Timestamp {
@@ -18,6 +18,14 @@ fn days_ago(days: i64) -> Timestamp {
     Timestamp::now()
         .checked_sub(SignedDuration::from_hours(days * 24))
         .unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+pub fn identities() -> Vec<Identity> {
+    vec![Identity {
+        id: IdentityId("sample-you".into()),
+        name: "You".into(),
+        email: "you@yogg.local".into(),
+    }]
 }
 
 pub fn mailboxes() -> Vec<Mailbox> {

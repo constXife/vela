@@ -7,6 +7,7 @@
 //! Credentials are stored in the OS Keyring (`org.freedesktop.secrets`) with
 //! non-secret account metadata in `~/.config/vela/config.toml` (`0600`).
 
+mod compose;
 mod sample;
 mod widgets;
 
@@ -25,9 +26,10 @@ use cosmic::{ApplicationExt, Element, executor, widget};
 use jiff::{Timestamp, Zoned, tz::TimeZone};
 use vela_cache::VelaCache;
 use vela_core::{
-    Attachment, BlobId, EmailAddress, KnownAddress, Mailbox, MailboxId, MailboxRole,
+    Attachment, BlobId, EmailAddress, Identity, KnownAddress, Mailbox, MailboxId, MailboxRole,
     Message as MailMessage, MessageId, RemoteImagePolicy, ThreadId, ThreadSummary,
 };
+use vela_flows::compose::ReplyKind;
 use vela_flows::{
     InboxEffect, InboxEvent, InboxState, SearchInput, SearchQuery, Suggestion, ThreadFilter,
     TriageAction, html,
@@ -256,6 +258,11 @@ struct App {
     auto_mark_read: bool,
     body_editors: HashMap<MessageId, widget::text_editor::Content>,
     thread_windows: HashMap<window::Id, ThreadWindowState>,
+    compose_windows: HashMap<window::Id, compose::ComposeWindow>,
+    /// Sending identities of the active session, loaded on first reply.
+    identities: Option<Vec<Identity>>,
+    /// Reply waiting for `identities` to load.
+    pending_reply: Option<(MailMessage, ReplyKind)>,
     last_thread_click: Option<(ThreadId, std::time::Instant)>,
 }
 
@@ -390,10 +397,25 @@ enum Message {
     MinimizeThreadWindow(window::Id),
     ThreadWindowBodyAction(window::Id, MessageId, widget::text_editor::Action),
     ThreadWindowTriage(window::Id, ThreadWindowAction),
+    /// Reply to the last message of the selected conversation.
+    ReplyToSelected(ReplyKind),
+    /// Reply to message `index` of the main conversation (`None`) or of a
+    /// thread window.
+    Reply(Option<window::Id>, usize, ReplyKind),
+    IdentitiesLoaded {
+        session_gen: u64,
+        result: Result<Vec<Identity>, String>,
+    },
+    ComposeWindowOpened(window::Id),
+    Compose(window::Id, compose::ComposeMsg),
+    /// A background draft save or delete after its window closed.
+    DraftStored(Result<&'static str, String>),
 }
 
 impl App {
     fn bump_session_gen(&mut self) -> u64 {
+        self.identities = None;
+        self.pending_reply = None;
         self.session_gen = self.session_gen.wrapping_add(1);
         self.session_gen
     }
@@ -849,6 +871,9 @@ impl cosmic::Application for App {
             auto_mark_read: false,
             body_editors: HashMap::new(),
             thread_windows: HashMap::new(),
+            compose_windows: HashMap::new(),
+            identities: None,
+            pending_reply: None,
             last_thread_click: None,
         };
 
@@ -906,7 +931,9 @@ impl cosmic::Application for App {
                     "u" => Some(Message::ToggleRead),
                     "s" => Some(Message::ToggleFlag),
                     "z" => Some(Message::Undo),
-                    "r" => Some(Message::SyncNow),
+                    "r" => Some(Message::ReplyToSelected(ReplyKind::Reply)),
+                    "a" => Some(Message::ReplyToSelected(ReplyKind::ReplyAll)),
+                    "R" => Some(Message::SyncNow),
                     "/" => Some(Message::FocusSearch),
                     "?" => Some(Message::ToggleShortcuts),
                     "\\" => Some(Message::ToggleSidebar),
@@ -2026,6 +2053,61 @@ impl cosmic::Application for App {
                     triage_task
                 }
             }
+            Message::ReplyToSelected(kind) => {
+                let last = self.inbox.conversation.len().checked_sub(1);
+                match last {
+                    Some(index) => self.update(Message::Reply(None, index, kind)),
+                    None => Task::none(),
+                }
+            }
+            Message::Reply(source, index, kind) => {
+                let messages = match source {
+                    None => Some(&self.inbox.conversation),
+                    Some(win) => self.thread_windows.get(&win).map(|state| &state.messages),
+                };
+                match messages.and_then(|m| m.get(index)).cloned() {
+                    Some(original) => self.start_reply(original, kind),
+                    None => Task::none(),
+                }
+            }
+            Message::IdentitiesLoaded {
+                session_gen,
+                result,
+            } => {
+                if session_gen != self.session_gen {
+                    return Task::none();
+                }
+                let pending = self.pending_reply.take();
+                match result {
+                    Ok(identities) => {
+                        self.identities = Some(identities.clone());
+                        match pending {
+                            Some((original, kind)) => {
+                                self.open_compose_window(&original, kind, identities)
+                            }
+                            None => Task::none(),
+                        }
+                    }
+                    Err(err) => {
+                        self.dispatch(InboxEvent::ReportError(format!("Cannot reply: {err}")))
+                    }
+                }
+            }
+            Message::ComposeWindowOpened(id) => {
+                if let Some(state) = self.compose_windows.get(&id) {
+                    let title = format!("Reply: {}", state.title());
+                    let _ = self.set_window_title(title, id);
+                }
+                Task::none()
+            }
+            Message::Compose(win, msg) => self.update_compose(win, msg),
+            Message::DraftStored(result) => match result {
+                Ok(note) => {
+                    self.inbox.status_banner = Some(note.to_string());
+                    Task::none()
+                }
+                Err(err) => self.dispatch(InboxEvent::ReportError(err)),
+            },
         }
     }
 
@@ -2069,6 +2151,8 @@ impl cosmic::Application for App {
             Some(Message::CloseSettings)
         } else if self.thread_windows.contains_key(&id) {
             Some(Message::CloseThreadWindow(id))
+        } else if self.compose_windows.contains_key(&id) {
+            Some(Message::Compose(id, compose::ComposeMsg::Close))
         } else {
             None
         }
@@ -2097,10 +2181,196 @@ impl cosmic::Application for App {
             self.view_settings_window()
         } else if let Some(state) = self.thread_windows.get(&id) {
             self.view_thread_window(id, state)
+        } else if let Some(state) = self.compose_windows.get(&id) {
+            state.view(id)
         } else {
             widget::container(widget::text::body("Unknown window"))
                 .center(Length::Fill)
                 .into()
+        }
+    }
+}
+
+/// Reply composition: opening compose windows and running their network work.
+impl App {
+    fn start_reply(&mut self, original: MailMessage, kind: ReplyKind) -> Task<Message> {
+        if let Some(identities) = self.identities.clone() {
+            return self.open_compose_window(&original, kind, identities);
+        }
+        let Some(session) = self.session.clone() else {
+            if self.cache.is_none() {
+                return self.open_compose_window(&original, kind, sample::identities());
+            }
+            return self.dispatch(InboxEvent::ReportError(
+                "Cannot reply: not connected to the mail server yet".into(),
+            ));
+        };
+        let already_loading = self.pending_reply.replace((original, kind)).is_some();
+        if already_loading {
+            return Task::none();
+        }
+        let session_gen = self.session_gen;
+        cosmic::task::future(async move {
+            let result = session.identities().await.map_err(|e| e.to_string());
+            Message::IdentitiesLoaded {
+                session_gen,
+                result,
+            }
+        })
+    }
+
+    fn open_compose_window(
+        &mut self,
+        original: &MailMessage,
+        kind: ReplyKind,
+        identities: Vec<Identity>,
+    ) -> Task<Message> {
+        let draft =
+            match vela_flows::compose::reply(original, kind, &identities, &TimeZone::system()) {
+                Ok(draft) => draft,
+                Err(err) => {
+                    return self.dispatch(InboxEvent::ReportError(format!("Cannot reply: {err}")));
+                }
+            };
+        let (win_id, spawn_window) = window::open(window::Settings {
+            size: Size::new(760.0, 640.0),
+            min_size: Some(Size::new(520.0, 420.0)),
+            exit_on_close_request: false,
+            decorations: false,
+            transparent: false,
+            ..Default::default()
+        });
+        let state =
+            compose::ComposeWindow::new(self.session_gen, draft, identities, self.address_book());
+        self.compose_windows.insert(win_id, state);
+        spawn_window.map(|id| cosmic::Action::App(Message::ComposeWindowOpened(id)))
+    }
+
+    /// Session plus Drafts and Sent mailboxes for a compose window started
+    /// in session generation `session_gen`.
+    fn submission_target(
+        &self,
+        session_gen: u64,
+    ) -> Result<(Arc<JmapSession>, MailboxId, MailboxId), String> {
+        if session_gen != self.session_gen {
+            return Err("The account changed since this reply was started.".into());
+        }
+        let Some(session) = self.session.clone() else {
+            return Err(if self.cache.is_none() {
+                "Sample mode cannot send mail.".into()
+            } else {
+                "Not connected to the mail server.".into()
+            });
+        };
+        let mailbox = |role| {
+            self.inbox
+                .mailbox_by_role(role)
+                .map(|m| m.id.clone())
+                .ok_or_else(|| vela_core::VelaError::MissingRole(role).to_string())
+        };
+        Ok((
+            session,
+            mailbox(MailboxRole::Drafts)?,
+            mailbox(MailboxRole::Sent)?,
+        ))
+    }
+
+    fn update_compose(&mut self, win: window::Id, msg: compose::ComposeMsg) -> Task<Message> {
+        use compose::{ComposeMsg, Outcome, Stored};
+
+        let Some(state) = self.compose_windows.get_mut(&win) else {
+            return Task::none();
+        };
+        let session_gen = state.session_gen;
+        match state.update(msg) {
+            Outcome::None => Task::none(),
+            Outcome::Drag => window::drag(win),
+            Outcome::Maximize => window::toggle_maximize(win),
+            Outcome::Minimize => window::minimize(win, true),
+            Outcome::Send { draft, stored } => {
+                let (session, drafts, sent) = match self.submission_target(session_gen) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        return self.update_compose(
+                            win,
+                            ComposeMsg::Sent {
+                                saved: None,
+                                result: Err(err),
+                            },
+                        );
+                    }
+                };
+                cosmic::task::future(async move {
+                    let saved = match stored {
+                        Stored::Unchanged(id) => Ok(id),
+                        Stored::New => session.save_draft(&draft, &drafts, None).await,
+                        Stored::Replace(old) => {
+                            session.save_draft(&draft, &drafts, Some(&old)).await
+                        }
+                    };
+                    let (saved, result) = match saved {
+                        Ok(id) => {
+                            let result = session
+                                .send_draft(&id, &draft.identity.id, &drafts, &sent)
+                                .await
+                                .map_err(|e| e.to_string());
+                            (Some(id), result)
+                        }
+                        Err(err) => (None, Err(err.to_string())),
+                    };
+                    Message::Compose(win, ComposeMsg::Sent { saved, result })
+                })
+            }
+            Outcome::Sent => {
+                self.compose_windows.remove(&win);
+                self.inbox.status_banner = Some("Message sent".into());
+                Task::batch([
+                    window::close(win),
+                    cosmic::Application::update(self, Message::SyncNow),
+                ])
+            }
+            Outcome::Close { save } => {
+                self.compose_windows.remove(&win);
+                let close = window::close(win);
+                let Some((draft, replaces)) = save else {
+                    return close;
+                };
+                let (session, drafts, _) = match self.submission_target(session_gen) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        let report = self
+                            .dispatch(InboxEvent::ReportError(format!("Draft not saved: {err}")));
+                        return Task::batch([close, report]);
+                    }
+                };
+                let save_task = cosmic::task::future(async move {
+                    let result = session
+                        .save_draft(&draft, &drafts, replaces.as_ref())
+                        .await
+                        .map(|_| "Draft saved")
+                        .map_err(|e| format!("Draft not saved: {e}"));
+                    Message::DraftStored(result)
+                });
+                Task::batch([close, save_task])
+            }
+            Outcome::Discard(stored) => {
+                self.compose_windows.remove(&win);
+                let close = window::close(win);
+                match (stored, self.session.clone()) {
+                    (Some(id), Some(session)) if session_gen == self.session_gen => {
+                        let delete_task = cosmic::task::future(async move {
+                            let result = session
+                                .delete_draft(&id)
+                                .await
+                                .map(|()| "Draft discarded")
+                                .map_err(|e| e.to_string());
+                            Message::DraftStored(result)
+                        });
+                        Task::batch([close, delete_task])
+                    }
+                    _ => close,
+                }
+            }
         }
     }
 }
@@ -2376,10 +2646,19 @@ impl App {
             ))
             .push(widget::divider::horizontal::light())
             .push(shortcut_section(
+                "Reply",
+                &[
+                    ("R", "Reply to the latest message"),
+                    ("A", "Reply to all"),
+                    ("Ctrl+Enter", "Send (in the reply window)"),
+                ],
+            ))
+            .push(widget::divider::horizontal::light())
+            .push(shortcut_section(
                 "Search & Global",
                 &[
                     ("/", "Focus search bar"),
-                    ("R", "Sync mailboxes & threads"),
+                    ("Shift+R", "Sync mailboxes & threads"),
                     ("Ctrl+B  /  \\", "Toggle Mailboxes sidebar"),
                     ("Ctrl+,", "Open / close Settings"),
                     ("Esc", "Close dialog / clear filters"),
@@ -2638,7 +2917,7 @@ impl App {
         let sync_tooltip = if is_syncing {
             "Syncing…"
         } else if self.session.is_some() {
-            "Sync now (R)"
+            "Sync now (Shift+R)"
         } else {
             "Sample mode"
         };
@@ -3523,6 +3802,18 @@ impl App {
                 widget::tooltip::Position::Bottom,
             );
 
+            // Text, not icons: the COSMIC icon theme has no `mail-reply-sender`.
+            let reply_btn = widget::button::text("Reply").on_press(Message::Reply(
+                window_id,
+                msg_idx,
+                ReplyKind::Reply,
+            ));
+            let reply_all_btn = widget::button::text("Reply all").on_press(Message::Reply(
+                window_id,
+                msg_idx,
+                ReplyKind::ReplyAll,
+            ));
+
             let mut meta_col = widget::column::with_capacity(3).spacing(2).push(
                 widget::row::with_capacity(4)
                     .push(
@@ -3534,6 +3825,8 @@ impl App {
                         widget::text::caption(timestamp)
                             .class(cosmic::theme::Text::Custom(muted_text_style)),
                     )
+                    .push(reply_btn)
+                    .push(reply_all_btn)
                     .push(copy_btn)
                     .spacing(8)
                     .align_y(Alignment::Center),
