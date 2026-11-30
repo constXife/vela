@@ -12,13 +12,18 @@ use std::collections::HashMap;
 use std::fmt;
 
 use jiff::Timestamp;
+use jmap_client::core::set::SetObject;
 use jmap_client::email::{self, Property as EmailProperty};
 use jmap_client::thread::Property as ThreadProperty;
 use vela_core::{
-    Attachment, BlobId, EmailAddress, Mailbox, MailboxId, MailboxRole, Message, MessageId,
-    ThreadId, ThreadSummary, VelaError,
+    Attachment, BlobId, Draft, EmailAddress, Identity, IdentityId, Mailbox, MailboxId, MailboxRole,
+    Message, MessageId, ThreadId, ThreadSummary, VelaError,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+const SUBMISSION_CAPABILITY: &str = "urn:ietf:params:jmap:submission";
+/// JMAP body part id used for the single `text/plain` part of a draft.
+const DRAFT_TEXT_PART: &str = "text";
 
 /// Maximum inline blob size fetched automatically (10 MiB).
 const MAX_INLINE_BLOB_BYTES: usize = 10 * 1024 * 1024;
@@ -660,6 +665,166 @@ impl JmapSession {
         Ok(())
     }
 
+    /// Sending identities of the account (`Identity/get`).
+    ///
+    /// Fails when the server does not advertise JMAP submission, so callers
+    /// can tell "cannot send from this account" apart from a transport error.
+    pub async fn identities(&self) -> Result<Vec<Identity>, VelaError> {
+        self.require_submission()?;
+        let mut request = self.client.build();
+        request.get_identity().properties([
+            jmap_client::identity::Property::Id,
+            jmap_client::identity::Property::Name,
+            jmap_client::identity::Property::Email,
+        ]);
+        let mut response = request
+            .send_get_identity()
+            .await
+            .map_err(|err| VelaError::Transport(err.to_string()))?;
+        Ok(response
+            .take_list()
+            .into_iter()
+            .filter_map(|identity| {
+                Some(Identity {
+                    id: IdentityId(identity.id()?.to_string()),
+                    name: identity.name().unwrap_or_default().to_string(),
+                    email: identity.email()?.to_string(),
+                })
+            })
+            .collect())
+    }
+
+    /// Store `draft` in `drafts` as a new immutable Email, destroying the
+    /// previous version `replaces` in the same `Email/set` call.
+    pub async fn save_draft(
+        &self,
+        draft: &Draft,
+        drafts: &MailboxId,
+        replaces: Option<&MessageId>,
+    ) -> Result<MessageId, VelaError> {
+        let mut request = self.client.build();
+        let set = request.set_email();
+        let email = set.create();
+        email
+            .mailbox_ids([drafts.0.as_str()])
+            .keywords(["$draft", "$seen"])
+            .from([to_jmap_address(&draft.identity.address())])
+            .to(draft.to.iter().map(to_jmap_address))
+            .cc(draft.cc.iter().map(to_jmap_address))
+            .bcc(draft.bcc.iter().map(to_jmap_address))
+            .subject(draft.subject.as_str())
+            .body_value(DRAFT_TEXT_PART.to_string(), draft.body.as_str())
+            .text_body(
+                email::EmailBodyPart::new()
+                    .part_id(DRAFT_TEXT_PART)
+                    .content_type("text/plain"),
+            );
+        if let Some(parent) = &draft.in_reply_to {
+            email.in_reply_to([parent.as_str()]);
+        }
+        if !draft.references.is_empty() {
+            email.references(draft.references.iter().map(String::as_str));
+        }
+        let create_id = email
+            .create_id()
+            .ok_or_else(|| VelaError::Other("Email/set create id missing".into()))?;
+        if let Some(old) = replaces {
+            set.destroy([old.0.as_str()]);
+        }
+
+        let mut response = request
+            .send_set_email()
+            .await
+            .map_err(|err| VelaError::Transport(err.to_string()))?;
+        let created = response
+            .created(&create_id)
+            .map_err(|err| VelaError::Transport(format!("saving draft failed: {err}")))?;
+        if let Some(old) = replaces {
+            response.destroyed(&old.0).map_err(|err| {
+                VelaError::Transport(format!("removing previous draft failed: {err}"))
+            })?;
+        }
+        created
+            .id()
+            .map(|id| MessageId(id.to_string()))
+            .ok_or_else(|| VelaError::Transport("server returned a draft without an id".into()))
+    }
+
+    /// Submit a stored draft and, on success, file it from `drafts` into
+    /// `sent` without the `$draft` keyword.
+    ///
+    /// Idempotent: a draft that no longer carries `$draft` has already been
+    /// sent, so a retry after a lost response does not send it twice.
+    pub async fn send_draft(
+        &self,
+        draft_id: &MessageId,
+        identity_id: &IdentityId,
+        drafts: &MailboxId,
+        sent: &MailboxId,
+    ) -> Result<(), VelaError> {
+        self.require_submission()?;
+        let email = self
+            .client
+            .email_get(&draft_id.0, Some([EmailProperty::Keywords]))
+            .await
+            .map_err(|err| VelaError::Transport(err.to_string()))?
+            .ok_or_else(|| VelaError::Other(format!("draft {} no longer exists", draft_id.0)))?;
+        if !email.keywords().contains(&"$draft") {
+            tracing::info!(draft = %draft_id.0, "draft already sent; skipping submission");
+            return Ok(());
+        }
+
+        let mut request = self.client.build();
+        let set = request.set_email_submission();
+        let create_id = set
+            .create()
+            .email_id(draft_id.0.as_str())
+            .identity_id(identity_id.0.as_str())
+            .create_id()
+            .ok_or_else(|| VelaError::Other("EmailSubmission/set create id missing".into()))?;
+        set.arguments()
+            .on_success_update_email(&create_id)
+            .mailbox_id(&drafts.0, false)
+            .mailbox_id(&sent.0, true)
+            .keyword("$draft", false);
+
+        let mut response = request
+            .send()
+            .await
+            .map_err(|err| VelaError::Transport(err.to_string()))?
+            .unwrap_method_responses();
+        if response.is_empty() {
+            return Err(VelaError::Transport(
+                "empty JMAP response for EmailSubmission/set".into(),
+            ));
+        }
+        response
+            .remove(0)
+            .unwrap_set_email_submission()
+            .map_err(|err| VelaError::Transport(err.to_string()))?
+            .created(&create_id)
+            .map_err(|err| VelaError::Transport(format!("sending failed: {err}")))?;
+        Ok(())
+    }
+
+    /// Permanently delete a stored draft (the compose window's Discard).
+    pub async fn delete_draft(&self, draft_id: &MessageId) -> Result<(), VelaError> {
+        self.client
+            .email_destroy(&draft_id.0)
+            .await
+            .map_err(|err| VelaError::Transport(format!("deleting draft failed: {err}")))
+    }
+
+    fn require_submission(&self) -> Result<(), VelaError> {
+        if self.client.session().has_capability(SUBMISSION_CAPABILITY) {
+            Ok(())
+        } else {
+            Err(VelaError::Other(
+                "this JMAP server does not support sending mail (no submission capability)".into(),
+            ))
+        }
+    }
+
     /// Download a blob (inline image or attachment) with a size ceiling.
     pub async fn download_blob(&self, blob_id: &BlobId) -> Result<Vec<u8>, VelaError> {
         self.download_with_limit(blob_id, MAX_INLINE_BLOB_BYTES)
@@ -759,6 +924,18 @@ fn map_addresses(addrs: Option<&[jmap_client::email::EmailAddress]>) -> Vec<Emai
             email: a.email().to_string(),
         })
         .collect()
+}
+
+fn to_jmap_address(addr: &EmailAddress) -> email::EmailAddress {
+    match addr
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) => (name, addr.email.as_str()).into(),
+        None => addr.email.as_str().into(),
+    }
 }
 
 fn map_timestamp(secs: Option<i64>) -> Timestamp {
