@@ -19,6 +19,10 @@ pub struct ThreadId(pub String);
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MessageId(pub String);
 
+/// Opaque server-assigned sending identity identifier (JMAP `Identity.id`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct IdentityId(pub String);
+
 /// Opaque server-assigned blob identifier (JMAP `blobId`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BlobId(pub String);
@@ -189,12 +193,54 @@ pub struct Message {
     pub from: Vec<EmailAddress>,
     pub to: Vec<EmailAddress>,
     pub cc: Vec<EmailAddress>,
+    pub reply_to: Vec<EmailAddress>,
+    /// RFC 5322 `Message-ID` without angle brackets.
+    pub internet_message_id: Option<String>,
+    /// RFC 5322 `References` ids without angle brackets, oldest first.
+    pub references: Vec<String>,
     pub received_at: Timestamp,
     pub unread: bool,
     pub text_body: Option<String>,
     pub html_body: Option<String>,
     pub attachments: Vec<Attachment>,
     pub has_remote_images: bool,
+}
+
+/// An address the account may send from (JMAP `Identity`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub id: IdentityId,
+    pub name: String,
+    pub email: String,
+}
+
+impl Identity {
+    pub fn address(&self) -> EmailAddress {
+        EmailAddress {
+            name: Some(self.name.clone()).filter(|n| !n.trim().is_empty()),
+            email: self.email.clone(),
+        }
+    }
+}
+
+/// A plain-text message being composed, stored on the server in `Drafts`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    pub identity: Identity,
+    pub to: Vec<EmailAddress>,
+    pub cc: Vec<EmailAddress>,
+    pub bcc: Vec<EmailAddress>,
+    pub subject: String,
+    pub body: String,
+    /// `Message-ID` of the message being replied to, without angle brackets.
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+}
+
+impl Draft {
+    pub fn recipients(&self) -> impl Iterator<Item = &EmailAddress> {
+        self.to.iter().chain(&self.cc).chain(&self.bcc)
+    }
 }
 
 /// Policy controlling external `http(s)://` image loading for a message.

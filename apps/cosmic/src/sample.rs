@@ -147,6 +147,9 @@ pub fn messages_for_thread(thread_id: &ThreadId) -> Vec<Message> {
                     email: "you@yogg.local".into(),
                 }],
                 cc: vec![],
+                reply_to: vec![],
+                internet_message_id: None,
+                references: vec![],
                 received_at: minutes_ago(42),
                 unread: false,
                 text_body: Some(
@@ -174,6 +177,9 @@ pub fn messages_for_thread(thread_id: &ThreadId) -> Vec<Message> {
                     email: "vela@yogg.local".into(),
                 }],
                 cc: vec![],
+                reply_to: vec![],
+                internet_message_id: None,
+                references: vec![],
                 received_at: minutes_ago(12),
                 unread: true,
                 text_body: Some(
@@ -198,6 +204,9 @@ pub fn messages_for_thread(thread_id: &ThreadId) -> Vec<Message> {
                 email: "you@yogg.local".into(),
             }],
             cc: vec![],
+            reply_to: vec![],
+            internet_message_id: None,
+            references: vec![],
             received_at: days_ago(1),
             unread: true,
             text_body: Some(
@@ -222,6 +231,9 @@ pub fn messages_for_thread(thread_id: &ThreadId) -> Vec<Message> {
                 email: "you@yogg.local".into(),
             }],
             cc: vec![],
+            reply_to: vec![],
+            internet_message_id: None,
+            references: vec![],
             received_at: days_ago(4),
             unread: false,
             text_body: Some(

@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 /// Bump on any schema change: a cache with another version is dropped and
 /// rebuilt from the server (it holds no data the server does not have).
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
 
 /// Thread-safe handle to the local SQLCipher cache database.
 pub struct VelaCache {
@@ -386,8 +386,9 @@ impl VelaCache {
                 .prepare(
                     "INSERT OR REPLACE INTO messages
                      (id, thread_id, position, subject, from_json, to_json, cc_json,
+                      reply_to_json, internet_message_id, references_json,
                       received_at, unread, text_body, html_body, attachments_json, has_remote_images)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 )
                 .map_err(db_err)?;
 
@@ -395,6 +396,8 @@ impl VelaCache {
                 let from_json = serde_json::to_string(&msg.from).map_err(json_err)?;
                 let to_json = serde_json::to_string(&msg.to).map_err(json_err)?;
                 let cc_json = serde_json::to_string(&msg.cc).map_err(json_err)?;
+                let reply_to_json = serde_json::to_string(&msg.reply_to).map_err(json_err)?;
+                let references_json = serde_json::to_string(&msg.references).map_err(json_err)?;
                 let attachments_json = serde_json::to_string(&msg.attachments).map_err(json_err)?;
 
                 stmt.execute(params![
@@ -405,6 +408,9 @@ impl VelaCache {
                     from_json,
                     to_json,
                     cc_json,
+                    reply_to_json,
+                    msg.internet_message_id,
+                    references_json,
                     msg.received_at.as_second(),
                     i64::from(msg.unread),
                     msg.text_body,
@@ -461,7 +467,8 @@ impl VelaCache {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, subject, from_json, to_json, cc_json, received_at, unread,
+                "SELECT id, subject, from_json, to_json, cc_json, reply_to_json,
+                        internet_message_id, references_json, received_at, unread,
                         text_body, html_body, attachments_json, has_remote_images
                  FROM messages
                  WHERE thread_id = ?1
@@ -477,12 +484,15 @@ impl VelaCache {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)? != 0,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, i64>(10)? != 0,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)? != 0,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, i64>(13)? != 0,
                 ))
             })
             .map_err(db_err)?;
@@ -495,6 +505,9 @@ impl VelaCache {
                 from_json,
                 to_json,
                 cc_json,
+                reply_to_json,
+                internet_message_id,
+                references_json,
                 received_secs,
                 unread,
                 text_body,
@@ -505,6 +518,10 @@ impl VelaCache {
             let from: Vec<EmailAddress> = serde_json::from_str(&from_json).map_err(json_err)?;
             let to: Vec<EmailAddress> = serde_json::from_str(&to_json).map_err(json_err)?;
             let cc: Vec<EmailAddress> = serde_json::from_str(&cc_json).map_err(json_err)?;
+            let reply_to: Vec<EmailAddress> =
+                serde_json::from_str(&reply_to_json).map_err(json_err)?;
+            let references: Vec<String> =
+                serde_json::from_str(&references_json).map_err(json_err)?;
             let attachments: Vec<Attachment> =
                 serde_json::from_str(&attachments_json).map_err(json_err)?;
             let received_at =
@@ -516,6 +533,9 @@ impl VelaCache {
                 from,
                 to,
                 cc,
+                reply_to,
+                internet_message_id,
+                references,
                 received_at,
                 unread,
                 text_body,
@@ -699,6 +719,9 @@ fn init_schema(conn: &Connection) -> Result<(), VelaError> {
              from_json         TEXT NOT NULL,
              to_json           TEXT NOT NULL,
              cc_json           TEXT NOT NULL,
+             reply_to_json     TEXT NOT NULL,
+             internet_message_id TEXT,
+             references_json   TEXT NOT NULL,
              received_at       INTEGER NOT NULL,
              unread            INTEGER NOT NULL,
              text_body         TEXT,
@@ -888,6 +911,12 @@ mod tests {
                 email: "you@example.com".into(),
             }],
             cc: vec![],
+            reply_to: vec![EmailAddress {
+                name: None,
+                email: "noreply@example.com".into(),
+            }],
+            internet_message_id: Some("m-1@example.com".into()),
+            references: vec!["m-0@example.com".into()],
             received_at: Timestamp::from_second(1_700_000_000).unwrap(),
             unread: true,
             text_body: Some(format!("Body containing {secret_marker}")),

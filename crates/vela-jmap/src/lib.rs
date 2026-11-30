@@ -496,6 +496,9 @@ impl JmapSession {
             EmailProperty::From,
             EmailProperty::To,
             EmailProperty::Cc,
+            EmailProperty::ReplyTo,
+            EmailProperty::MessageId,
+            EmailProperty::References,
             EmailProperty::ReceivedAt,
             EmailProperty::Keywords,
             EmailProperty::TextBody,
@@ -592,6 +595,12 @@ impl JmapSession {
                 from: map_addresses(email.from()),
                 to: map_addresses(email.to()),
                 cc: map_addresses(email.cc()),
+                reply_to: map_addresses(email.reply_to()),
+                internet_message_id: email.message_id().and_then(|ids| ids.first()).cloned(),
+                references: email
+                    .references()
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default(),
                 received_at: map_timestamp(email.received_at()),
                 unread: !email.keywords().contains(&"$seen"),
                 text_body,
