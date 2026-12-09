@@ -410,6 +410,9 @@ enum Message {
     Compose(window::Id, compose::ComposeMsg),
     /// A background draft save or delete after its window closed.
     DraftStored(Result<&'static str, String>),
+    /// Keyboard shortcut delivered to a specific window; only acted on for the
+    /// main window so compose, settings and detached thread windows stay isolated.
+    MainWindowShortcut(window::Id, Box<Message>),
 }
 
 impl App {
@@ -897,50 +900,58 @@ impl cosmic::Application for App {
             return Subscription::none();
         }
 
-        let keys = event::listen_with(|ev, status, _window| {
+        let keys = event::listen_with(|ev, status, window| {
             if matches!(status, event::Status::Captured) {
                 return None;
             }
             let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = ev else {
                 return None;
             };
-            if modifiers.control() && !modifiers.alt() && !modifiers.logo() {
+            let msg = if modifiers.control() && !modifiers.alt() && !modifiers.logo() {
                 if let keyboard::Key::Character(ref c) = key {
-                    return match c.as_str() {
+                    match c.as_str() {
                         "b" => Some(Message::ToggleSidebar),
                         "," => Some(Message::ToggleSettings),
                         _ => None,
-                    };
+                    }
+                } else {
+                    None
                 }
-                return None;
-            }
-            if modifiers.control() || modifiers.alt() || modifiers.logo() {
-                return None;
-            }
-            match key {
-                keyboard::Key::Named(keyboard::key::Named::ArrowDown) => Some(Message::SelectNext),
-                keyboard::Key::Named(keyboard::key::Named::ArrowUp) => Some(Message::SelectPrev),
-                keyboard::Key::Named(
-                    keyboard::key::Named::Delete | keyboard::key::Named::Backspace,
-                ) => Some(Message::Trash),
-                keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::EscapePressed),
-                keyboard::Key::Character(ref c) => match c.as_str() {
-                    "j" => Some(Message::SelectNext),
-                    "k" => Some(Message::SelectPrev),
-                    "e" => Some(Message::Archive),
-                    "u" => Some(Message::ToggleRead),
-                    "s" => Some(Message::ToggleFlag),
-                    "z" => Some(Message::Undo),
-                    "r" => Some(Message::ReplyToSelected(ReplyKind::Reply)),
-                    "a" => Some(Message::ReplyToSelected(ReplyKind::ReplyAll)),
-                    "R" => Some(Message::SyncNow),
-                    "/" => Some(Message::FocusSearch),
-                    "?" => Some(Message::ToggleShortcuts),
-                    "\\" => Some(Message::ToggleSidebar),
+            } else if modifiers.control() || modifiers.alt() || modifiers.logo() {
+                None
+            } else {
+                match key {
+                    keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+                        Some(Message::SelectNext)
+                    }
+                    keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+                        Some(Message::SelectPrev)
+                    }
+                    keyboard::Key::Named(
+                        keyboard::key::Named::Delete | keyboard::key::Named::Backspace,
+                    ) => Some(Message::Trash),
+                    keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                        Some(Message::EscapePressed)
+                    }
+                    keyboard::Key::Character(ref c) => match c.as_str() {
+                        "j" => Some(Message::SelectNext),
+                        "k" => Some(Message::SelectPrev),
+                        "e" => Some(Message::Archive),
+                        "u" => Some(Message::ToggleRead),
+                        "s" => Some(Message::ToggleFlag),
+                        "z" => Some(Message::Undo),
+                        "r" => Some(Message::ReplyToSelected(ReplyKind::Reply)),
+                        "a" => Some(Message::ReplyToSelected(ReplyKind::ReplyAll)),
+                        "R" => Some(Message::SyncNow),
+                        "/" => Some(Message::FocusSearch),
+                        "?" => Some(Message::ToggleShortcuts),
+                        "\\" => Some(Message::ToggleSidebar),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
-            }
+                }
+            }?;
+            Some(Message::MainWindowShortcut(window, Box::new(msg)))
         });
 
         if self.resizing.is_some() {
@@ -2108,6 +2119,13 @@ impl cosmic::Application for App {
                 }
                 Err(err) => self.dispatch(InboxEvent::ReportError(err)),
             },
+            Message::MainWindowShortcut(win, inner) => {
+                if self.core.main_window_id() == Some(win) {
+                    self.update(*inner)
+                } else {
+                    Task::none()
+                }
+            }
         }
     }
 

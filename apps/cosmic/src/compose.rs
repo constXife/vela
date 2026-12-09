@@ -258,20 +258,33 @@ impl ComposeWindow {
                 self.field_mut(field).set_draft(&text);
                 self.suggest_field = Some(field);
                 self.suggest_highlight = None;
+                self.dirty = true;
             }
             RecipientMsg::Submit => {
-                if let Err(bad) = self.field_mut(field).commit() {
-                    self.error = Some(format!("Not a valid address: {bad}"));
+                match self.field_mut(field).commit() {
+                    Ok(()) => self.error = None,
+                    Err(bad) => self.error = Some(format!("Not a valid address: {bad}")),
                 }
                 self.suggest_field = None;
+                self.dirty = true;
             }
-            RecipientMsg::Edit(index) => self.field_mut(field).edit(index),
-            RecipientMsg::Remove(index) => self.field_mut(field).remove(index),
-            RecipientMsg::RemoveLast => self.field_mut(field).remove_last(),
+            RecipientMsg::Edit(index) => {
+                self.field_mut(field).edit(index);
+                self.dirty = true;
+            }
+            RecipientMsg::Remove(index) => {
+                self.field_mut(field).remove(index);
+                self.dirty = true;
+            }
+            RecipientMsg::RemoveLast => {
+                self.field_mut(field).remove_last();
+                self.dirty = true;
+            }
             RecipientMsg::Accept(index) => {
                 if let Some(known) = self.suggestions(field).get(index) {
                     let addr = known.address.clone();
                     self.field_mut(field).accept(addr);
+                    self.dirty = true;
                 }
                 self.suggest_field = None;
                 self.suggest_highlight = None;
@@ -282,7 +295,6 @@ impl ComposeWindow {
                 self.suggest_highlight = None;
             }
         }
-        self.dirty = true;
     }
 
     pub fn view(&self, win: window::Id) -> Element<'_, Message> {

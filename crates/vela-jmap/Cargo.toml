@@ -19,4 +19,5 @@ vela-core.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 vela-flows.workspace = true

@@ -672,6 +672,9 @@ impl JmapSession {
     pub async fn identities(&self) -> Result<Vec<Identity>, VelaError> {
         self.require_submission()?;
         let mut request = self.client.build();
+        // jmap-client 0.3's `get_identity` omits `urn:ietf:params:jmap:submission`
+        // from `using`, which RFC 8621 §6 requires for `Identity/get`.
+        request.add_capability(jmap_client::URI::Submission);
         request.get_identity().properties([
             jmap_client::identity::Property::Id,
             jmap_client::identity::Property::Name,
@@ -1067,7 +1070,327 @@ fn validate_session_endpoints(
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_host, validate_server_url, validate_session_url};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+    use vela_core::{Draft, EmailAddress, Identity, IdentityId, MailboxId, MessageId};
+
+    use super::{
+        JmapConfig, JmapCredentials, JmapSession, SUBMISSION_CAPABILITY, extract_host,
+        validate_server_url, validate_session_url,
+    };
+
+    /// Tiny loopback HTTP/1.1 mock JMAP server that enforces `using` capabilities
+    /// and records every JMAP API request body.
+    fn spawn_mock_jmap(
+        handler: impl Fn(&Value) -> Value + Send + 'static,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let base_bg = base_url.clone();
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let Some(end) = header_end else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]);
+                let first_line = head.lines().next().unwrap_or_default();
+                let resp_json = if first_line.starts_with("GET ") {
+                    json!({
+                        "capabilities": {
+                            "urn:ietf:params:jmap:core": {
+                                "maxSizeUpload": 50_000_000,
+                                "maxConcurrentUpload": 4,
+                                "maxSizeRequest": 10_000_000,
+                                "maxConcurrentRequests": 4,
+                                "maxCallsInRequest": 16,
+                                "maxObjectsInGet": 500,
+                                "maxObjectsInSet": 500,
+                                "collationAlgorithms": []
+                            },
+                            "urn:ietf:params:jmap:mail": {},
+                            "urn:ietf:params:jmap:submission": {}
+                        },
+                        "accounts": {
+                            "acc-1": {
+                                "name": "me@example.test",
+                                "isPersonal": true,
+                                "isReadOnly": false,
+                                "accountCapabilities": {
+                                    "urn:ietf:params:jmap:mail": {},
+                                    "urn:ietf:params:jmap:submission": {}
+                                }
+                            }
+                        },
+                        "primaryAccounts": {
+                            "urn:ietf:params:jmap:mail": "acc-1",
+                            "urn:ietf:params:jmap:submission": "acc-1"
+                        },
+                        "username": "me@example.test",
+                        "apiUrl": format!("{base_bg}/jmap/api"),
+                        "downloadUrl": format!("{base_bg}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
+                        "uploadUrl": format!("{base_bg}/jmap/upload/{{accountId}}/"),
+                        "eventSourceUrl": format!("{base_bg}/jmap/events"),
+                        "state": "s0"
+                    })
+                } else {
+                    let body: Value =
+                        serde_json::from_slice(&buf[end..end + content_len]).unwrap_or(Value::Null);
+                    recorded_bg.lock().unwrap().push(body.clone());
+                    handler(&body)
+                };
+
+                let payload = serde_json::to_vec(&resp_json).unwrap();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(&payload);
+                let _ = stream.flush();
+            }
+        });
+
+        (base_url, recorded)
+    }
+
+    #[tokio::test]
+    async fn identities_save_and_send_draft_use_rfc_submission_capabilities() {
+        let draft_sent = Arc::new(Mutex::new(false));
+        let draft_sent_bg = Arc::clone(&draft_sent);
+
+        let (base_url, recorded) = spawn_mock_jmap(move |req| {
+            let using: Vec<&str> = req["using"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let calls = req["methodCalls"].as_array().unwrap();
+            let (method, args, call_id) = (
+                calls[0][0].as_str().unwrap(),
+                &calls[0][1],
+                calls[0][2].as_str().unwrap(),
+            );
+
+            match method {
+                "Identity/get" => {
+                    if !using.contains(&SUBMISSION_CAPABILITY) {
+                        return json!({
+                            "methodResponses": [["error", { "type": "unknownMethod" }, call_id]],
+                            "sessionState": "s0"
+                        });
+                    }
+                    json!({
+                        "methodResponses": [[
+                            "Identity/get",
+                            {
+                                "accountId": "acc-1",
+                                "state": "i1",
+                                "list": [{
+                                    "id": "id-1",
+                                    "name": "Me",
+                                    "email": "me@example.test"
+                                }],
+                                "notFound": []
+                            },
+                            call_id
+                        ]],
+                        "sessionState": "s0"
+                    })
+                }
+                "Email/set" => {
+                    let create_id = args["create"]
+                        .as_object()
+                        .and_then(|m| m.keys().next())
+                        .unwrap()
+                        .clone();
+                    json!({
+                        "methodResponses": [[
+                            "Email/set",
+                            {
+                                "accountId": "acc-1",
+                                "oldState": "e0",
+                                "newState": "e1",
+                                "created": {
+                                    create_id: {
+                                        "id": "draft-1",
+                                        "blobId": "b-1",
+                                        "threadId": "t-1",
+                                        "size": 123
+                                    }
+                                }
+                            },
+                            call_id
+                        ]],
+                        "sessionState": "s0"
+                    })
+                }
+                "Email/get" => {
+                    let keywords = if *draft_sent_bg.lock().unwrap() {
+                        json!({ "$seen": true })
+                    } else {
+                        json!({ "$draft": true, "$seen": true })
+                    };
+                    json!({
+                        "methodResponses": [[
+                            "Email/get",
+                            {
+                                "accountId": "acc-1",
+                                "state": "e1",
+                                "list": [{
+                                    "id": "draft-1",
+                                    "keywords": keywords
+                                }],
+                                "notFound": []
+                            },
+                            call_id
+                        ]],
+                        "sessionState": "s0"
+                    })
+                }
+                "EmailSubmission/set" => {
+                    assert!(using.contains(&SUBMISSION_CAPABILITY));
+                    let create_id = args["create"]
+                        .as_object()
+                        .and_then(|m| m.keys().next())
+                        .unwrap()
+                        .clone();
+                    *draft_sent_bg.lock().unwrap() = true;
+                    json!({
+                        "methodResponses": [
+                            [
+                                "EmailSubmission/set",
+                                {
+                                    "accountId": "acc-1",
+                                    "oldState": "sub0",
+                                    "newState": "sub1",
+                                    "created": {
+                                        create_id: {
+                                            "id": "sub-1",
+                                            "sendAt": "2026-12-08T15:00:00Z"
+                                        }
+                                    }
+                                },
+                                call_id
+                            ],
+                            [
+                                "Email/set",
+                                {
+                                    "accountId": "acc-1",
+                                    "oldState": "e1",
+                                    "newState": "e2",
+                                    "updated": { "draft-1": null }
+                                },
+                                call_id
+                            ]
+                        ],
+                        "sessionState": "s0"
+                    })
+                }
+                other => panic!("unexpected JMAP method: {other}"),
+            }
+        });
+
+        let session = JmapSession::connect(&JmapConfig {
+            server_url: base_url,
+            credentials: JmapCredentials::Bearer {
+                token: "test-token".into(),
+            },
+        })
+        .await
+        .unwrap();
+
+        let identities = session.identities().await.unwrap();
+        assert_eq!(
+            identities,
+            vec![Identity {
+                id: IdentityId("id-1".into()),
+                name: "Me".into(),
+                email: "me@example.test".into(),
+            }]
+        );
+
+        let draft = Draft {
+            identity: identities[0].clone(),
+            to: vec![EmailAddress {
+                name: Some("Alice".into()),
+                email: "alice@example.test".into(),
+            }],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Re: Hello".into(),
+            body: "Hi Alice!".into(),
+            in_reply_to: Some("m-1@example.test".into()),
+            references: vec!["m-0@example.test".into(), "m-1@example.test".into()],
+        };
+        let drafts_mb = MailboxId("mb-drafts".into());
+        let sent_mb = MailboxId("mb-sent".into());
+
+        let draft_id = session.save_draft(&draft, &drafts_mb, None).await.unwrap();
+        assert_eq!(draft_id, MessageId("draft-1".into()));
+
+        session
+            .send_draft(&draft_id, &identities[0].id, &drafts_mb, &sent_mb)
+            .await
+            .unwrap();
+        // Retrying send_draft after $draft is cleared must be a no-op (no second EmailSubmission/set).
+        session
+            .send_draft(&draft_id, &identities[0].id, &drafts_mb, &sent_mb)
+            .await
+            .unwrap();
+
+        let methods: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r["methodCalls"][0][0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "Identity/get",
+                "Email/set",
+                "Email/get",
+                "EmailSubmission/set",
+                "Email/get",
+            ]
+        );
+    }
 
     #[test]
     fn validates_jmap_server_url_scheme() {
